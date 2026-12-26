@@ -7,11 +7,11 @@
 // Core 1 — loop (pri 1): touch + redibujo
 // ═══════════════════════════════════════════════════════
 
+#include <FS.h>            // antes de WebServer.h (core 3.x lo necesita)
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <SPI.h>
 #include <WiFi.h>
-#include <WiFiManager.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <time.h>
@@ -20,7 +20,18 @@
 #include <TJpg_Decoder.h>
 #include <WiFiClientSecure.h>
 #include <Preferences.h>
+#include "wifi_redes.h"
 #include "secrets.h"
+
+// Backlight PWM: la API de LEDC cambió en el core 3.x; esto compila en 2.x y 3.x.
+#define BL_PIN 21
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  #define BL_ATTACH()  ledcAttach(BL_PIN, 5000, 8)
+  #define BL_WRITE(v)  ledcWrite(BL_PIN, (v))
+#else
+  #define BL_ATTACH()  do { ledcSetup(0, 5000, 8); ledcAttachPin(BL_PIN, 0); } while (0)
+  #define BL_WRITE(v)  ledcWrite(0, (v))
+#endif
 
 // ── FONT ENGINE ───────────────────────────────────────────────────────────────
 // Cambiá solo esta línea para cambiar la fuente de todo el proyecto:
@@ -182,30 +193,33 @@ const char* meses[]      = {"Ene.","Feb.","Mar.","Abr.","May.","Jun.","Jul.","Ag
   float ldrBaseAtAdjust    = 50.0f;   // LDR% al momento del último ajuste manual
   unsigned long lastBrightMs    = 0;
   unsigned long lastBrightTouch = 0;  // debounce propio para botones de brillo
-  int  lastBrightShown = -1;          // dirty-check para dibujarBrilloUI
-  bool lastAutoShown   = false;
 #endif
 
 // ── NASA ─────────────────────────────────
-String   nasaTitulo  = "--";
-String   nasaFecha   = "--";
-String   nasaVideoUrl = "";
-uint8_t* nasaJpeg    = nullptr;
-size_t   nasaJpegLen = 0;
+String   nasaTitulo    = "--";
+String   nasaFecha     = "--";
+String   nasaVideoUrl  = "";
+String   nasaLastImgUrl = "";   // persiste entre llamadas; se limpia si la fecha cambia
+uint8_t* nasaJpeg      = nullptr;
+size_t   nasaJpegLen   = 0;
 // NASA_KEY → secrets.h
 
 // ── Espy Face ────────────────────────────
 enum EspyState { ESPY_STARTUP, ESPY_IDLE, ESPY_FOCUS, ESPY_BREAK, ESPY_LOVE, ESPY_ANGRY };
 EspyState estadoEspy  = ESPY_STARTUP;
 String    tareaActual = "";
-unsigned long tiempoTarea    = 0;
 unsigned long tiempoInicioMs = 0;  // millis() cuando se recibio duration
 uint32_t      tiempoDuracion = 0;  // duracion total en segundos (0 = sin barra)
 bool          espyOneShot    = false; // true = reproducir una vez y volver a idle
 
 #include "screen_espy.h"
+#include "comandos.h"
+#include <DNSServer.h>
+DNSServer dnsPortal;
 #include "http_server.h"
+#include "wifi_portal.h"
 #include "udp_discovery.h"
+#include "mqtt_cloud.h"
 
 // ── Flags de redibujo ─────────────────────
 volatile bool climaNeedsRedraw   = false;
@@ -217,7 +231,8 @@ volatile bool nasaNeedsRedraw    = false;
 #define FETCH_INTERVAL  8000
 #define PRONOSTICO_EACH 28   // cada ~30 min
 #define NASA_EACH       56   // cada ~60 min
-#define FOREX_EACH 5  // cada 5 ciclos (~5.3 minutos)
+#define FOREX_EACH       5   // cada 5 ciclos (~5.3 minutos)
+#define DOMINANCIA_EACH  3   // cada 3 ciclos (~3.2 min) → ~500 calls/día → ~13,500/mes (dentro de 15k CMC free)
 int fetchStep  = 0;
 int fetchCiclo = 0;
 
@@ -297,6 +312,56 @@ void setFont(int fontSize) { setFont(tft, fontSize); }
 // ═══════════════════════════════════════════════════════
 // WIFI + NTP
 // ═══════════════════════════════════════════════════════
+bool serviciosIniciados = false;     // HTTP + UDP + mDNS arrancados
+volatile bool fetchInicialPendiente = false;  // la task de fondo hace un barrido completo al conectar
+unsigned long ultimoReintentoWiFi = 0;
+bool          redRegistrada       = false; // la red actual ya está en la lista
+unsigned long desconectadoDesde = 0; // tiempo desde la última desconexión WiFi
+
+// Punto de acceso propio, SIEMPRE encendido: ahí se abre http://192.168.4.1 para elegir
+// otra red Wi-Fi aunque la placa ya esté conectada a internet. Sin clave (abierta).
+#ifndef ESPY_AP_PASS
+  #define ESPY_AP_PASS ""             // vacío = red abierta, sin clave
+#endif
+#define ESPY_AP_SSID "espy-setup"
+
+// Mantener BOOT 3 s: borra todas las redes guardadas y reinicia.
+#define BOOT_PIN 0
+void tickBotonWiFi() {
+  static uint32_t desde = 0;
+  if (digitalRead(BOOT_PIN) == HIGH) { desde = 0; return; }
+  if (!desde) { desde = millis(); return; }
+  if (millis() - desde < 3000) return;
+  tft.fillScreen(COLOR_BG);
+  tft.setTextColor(COLOR_YELLOW, COLOR_BG); setFont(FONT_NORMAL);
+  tft.setCursor(10, 80);  tft.print("Wi-Fi borrado");
+  tft.setCursor(10, 110); tft.print("Solta el boton BOOT");
+  borrarRedes();
+  WiFi.disconnect(true, true);                       // también borra lo guardado por el core
+  while (digitalRead(BOOT_PIN) == LOW) delay(50);   // si reinicia apretado, entra en modo descarga
+  delay(300);
+  ESP.restart();
+}
+
+// Ejecuta (desde loop) la prueba de red pedida por la página de configuración.
+void procesarWiFiPendiente() {
+  if (!wifiPend) return;
+  String ssid = wifiPendSsid, pass = wifiPendPass;
+  wifiPend = false;
+  Serial.println("Probando red nueva: " + ssid);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(200);
+  if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid) {
+    guardarRed(ssid, pass);
+    redRegistrada = true;
+    wifiUltimoResultado = "conectado a " + ssid;
+  } else {
+    wifiUltimoResultado = "no se pudo conectar a " + ssid + " (clave incorrecta o fuera de alcance)";
+    if (!conectarGuardadas(8000)) WiFi.disconnect(false);   // volver a una red conocida
+  }
+}
+
 void conectarWiFi() {
   // Y=18: Título "ESPY"
   tft.setTextColor(COLOR_CYAN, COLOR_BG); setFont(FONT_MEDIUM);
@@ -310,20 +375,33 @@ void conectarWiFi() {
   tft.setTextColor(COLOR_CYAN, COLOR_BG); setFont(FONT_SMALL);
   tft.setCursor(10, 55); tft.print("Conectando Wi-Fi...");
 
-  // Y=67: -> busca 'espy-setup' en tu red wifi local
+  // Y=67: cómo cambiar de red
   tft.setTextColor(COLOR_MUTED, COLOR_BG); setFont(FONT_SMALL);
-  tft.setCursor(10, 67); tft.print("-> Busca 'espy-setup' en tu red wifi local...");
+  tft.setCursor(10, 67); tft.print("Cambiar red: Wi-Fi '" ESPY_AP_SSID "' -> 192.168.4.1");
 
-  // Conectar con WiFiManager
-  WiFiManager wm;
-  wm.setConfigPortalTimeout(120);
+  // Punto de acceso propio + estación: el portal nunca se apaga.
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);   // con ahorro de energía el panel responde lento o a veces no abre
+  WiFi.softAPdisconnect(true);   // borra cualquier clave que haya quedado guardada de una versión anterior
+  delay(100);
+  if (strlen(ESPY_AP_PASS) == 0) WiFi.softAP(ESPY_AP_SSID);   // red ABIERTA, sin clave
+  else                           WiFi.softAP(ESPY_AP_SSID, ESPY_AP_PASS);
+  dnsPortal.start(53, "*", WiFi.softAPIP());   // portal cautivo: el celu abre el panel solo
+  // El WebServer necesita la pila de red ya iniciada (WiFi.mode arriba): si no, el ESP32 se reinicia en bucle.
+  iniciarHttpServer();        // API + página de Wi-Fi: disponible por el AP aunque no haya internet
+  iniciarPortalWifiRutas();
+  WiFi.setAutoReconnect(false);   // si reintenta solo, salta de canal y el AP espy-setup se cae; reintentamos nosotros
+  WiFi.persistent(false);   // la lista de redes la manejamos nosotros (wifi_redes.h)
 
-  bool wifiOk = wm.autoConnect("espy-setup");
+  // Solo las redes de la lista: una red borrada desde el panel no vuelve sola.
+  bool wifiOk = conectarGuardadas(8000);
 
   if (!wifiOk) {
     tft.setTextColor(COLOR_YELLOW, COLOR_BG); setFont(FONT_SMALL);
-    tft.setCursor(10, 88); tft.print("-> sin conexion - offline");
-    delay(2000); return;
+    tft.setCursor(10, 88);  tft.print("-> sin red conocida a la vista");
+    tft.setCursor(10, 100); tft.print("   Wi-Fi: " ESPY_AP_SSID " (sin clave)");
+    tft.setCursor(10, 112); tft.print("   abri 192.168.4.1 en el navegador");
+    delay(2500); return;
   }
 
   // Y=88: wi-fi conectado
@@ -371,37 +449,68 @@ void sincronizarNTP() {
 // FIX CRASH: todos los atof usan safeAtof() para evitar atof(nullptr)
 // ═══════════════════════════════════════════════════════
 
+// Fallback por IP pública (ip-api.com, sin key). Se usa si Google falla.
+bool fetchGeoIPFallback() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  http.setTimeout(6000);
+  http.begin("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,country");
+  bool ok = false;
+  int code = http.GET();
+  if (code == 200) {
+    StaticJsonDocument<512> doc;
+    if (!deserializeJson(doc, http.getString()) && String((const char*)(doc["status"] | "")) == "success") {
+      float lat = doc["lat"] | 0.0f;
+      float lon = doc["lon"] | 0.0f;
+      String ciudad = doc["city"] | "";
+      if (ciudad.length() == 0) ciudad = doc["regionName"] | "";
+      if (ciudad.length() == 0) ciudad = doc["country"] | "";
+      if (lat != 0.0f || lon != 0.0f) {
+        latActual = lat; lonActual = lon;
+        if (ciudad.length() > 18) ciudad = ciudad.substring(0, 18);
+        if (ciudad.length() > 0) ciudadActual = ciudad;
+        Preferences prefs;
+        prefs.begin("espy", false);
+        prefs.putString("ciudad", ciudadActual);
+        prefs.putDouble("lat", latActual);
+        prefs.putDouble("lon", lonActual);
+        prefs.end();
+        Serial.println("GeoIP fallback OK: " + ciudadActual);
+        climaNeedsRedraw = true;
+        ok = true;
+      }
+    }
+  } else {
+    Serial.println("GeoIP fallback FAIL: HTTP " + String(code));
+  }
+  http.end();
+  return ok;
+}
+
 void fetchGeoIPGoogle() {
   if (WiFi.status() != WL_CONNECTED) return;
 
-  // Obtener SSID y BSSID del WiFi actual
-  String ssid = WiFi.SSID();
-  uint8_t* bssid = WiFi.BSSID();
-
-  if (!bssid || ssid.length() == 0) {
-    Serial.println("GeoIP: No WiFi conectado");
-    return;
-  }
-
-  // Convertir BSSID a string formato "aa:bb:cc:dd:ee:ff"
-  char bssidStr[18];
-  sprintf(bssidStr, "%02X:%02X:%02X:%02X:%02X:%02X",
-    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
-
-  // Construir JSON para Google Geolocation API
-  StaticJsonDocument<256> reqDoc;
+  // Google ubica por Wi-Fi solo si recibe al menos 2 redes; con una sola usa la IP
+  int redes = WiFi.scanNetworks();
+  DynamicJsonDocument reqDoc(2048);
   JsonArray wifiArray = reqDoc.createNestedArray("wifiAccessPoints");
-  JsonObject wifi = wifiArray.createNestedObject();
-  wifi["macAddress"] = String(bssidStr);
-  wifi["signalStrength"] = WiFi.RSSI();
+  for (int i = 0; i < redes && i < 10; i++) {
+    JsonObject wifi = wifiArray.createNestedObject();
+    wifi["macAddress"] = WiFi.BSSIDstr(i);
+    wifi["signalStrength"] = WiFi.RSSI(i);
+  }
+  WiFi.scanDelete();
+  Serial.println("GeoIP: " + String(wifiArray.size()) + " redes para Google");
 
   String requestBody;
   serializeJson(reqDoc, requestBody);
 
   // Enviar a Google Geolocation API
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http;
   http.setTimeout(5000);
-  http.begin("https://www.googleapis.com/geolocation/v1/geolocate?key=" + String(GOOGLE_GEOLOCATION_KEY));
+  http.begin(client, "https://www.googleapis.com/geolocation/v1/geolocate?key=" + String(GOOGLE_GEOLOCATION_KEY));
   http.addHeader("Content-Type", "application/json");
 
   int httpCode = http.POST(requestBody);
@@ -424,45 +533,44 @@ void fetchGeoIPGoogle() {
       climaNeedsRedraw = true;
     } else {
       Serial.println("GeoIP Google: respuesta sin coordenadas");
+      http.end();
+      fetchGeoIPFallback();
+      return;
     }
   } else {
     Serial.println("GeoIP Google FAIL: HTTP " + String(httpCode));
+    http.end();
+    fetchGeoIPFallback();
+    return;
   }
   http.end();
 }
 
 void fetchCiudadNominatim(float lat, float lng) {
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http;
   http.setTimeout(5000);
   String url = "https://nominatim.openstreetmap.org/reverse?format=json&lat="
              + String(lat, 6) + "&lon=" + String(lng, 6);
-  http.begin(url);
+  http.begin(client, url);
   http.addHeader("User-Agent", "EspyDevice");
 
-  if (http.GET() == 200) {
+  int codeNom = http.GET();
+  if (codeNom == 200) {
     StaticJsonDocument<1024> doc;
     deserializeJson(doc, http.getString());
 
     // Intentar obtener ciudad, si no, provincia, si no, país
     String ciudad = doc["address"]["city"] | "";
-    if (ciudad.length() == 0) {
-      ciudad = doc["address"]["county"] | "";
-    }
-    if (ciudad.length() == 0) {
-      ciudad = doc["address"]["state"] | "";
-    }
-    if (ciudad.length() == 0) {
-      ciudad = doc["address"]["country"] | "";
-    }
+    if (ciudad.length() == 0) ciudad = doc["address"]["county"] | "";
+    if (ciudad.length() == 0) ciudad = doc["address"]["state"]  | "";
+    if (ciudad.length() == 0) ciudad = doc["address"]["country"] | "";
 
     if (ciudad.length() > 0) {
-      // Truncar a 18 caracteres
-      if (ciudad.length() > 18) {
-        ciudad = ciudad.substring(0, 18);
-      }
+      if (ciudad.length() > 18) ciudad = ciudad.substring(0, 18);
       ciudadActual = ciudad;
 
-      // Guardar en preferences
       Preferences prefs;
       prefs.begin("espy", false);
       prefs.putString("ciudad", ciudadActual);
@@ -473,7 +581,7 @@ void fetchCiudadNominatim(float lat, float lng) {
       Serial.println("Ciudad Nominatim OK: " + ciudadActual);
     }
   } else {
-    Serial.println("Nominatim FAIL: HTTP " + String(http.GET()));
+    Serial.println("Nominatim FAIL: HTTP " + String(codeNom));
   }
   http.end();
 }
@@ -575,30 +683,44 @@ void fetchCripto() {
   if (WiFi.status() != WL_CONNECTED) return;
   const char* symbols[] = {"BTCUSDT","ETHUSDT","SOLUSDT"};
   const char* nombres[]  = {"BTC","ETH","SOL"};
-  HTTPClient http; http.setTimeout(8000);
+  int ok = 0;
   for (int i = 0; i < 3; i++) {
-    http.begin(String("https://api.binance.com/api/v3/ticker/24hr?symbol=") + symbols[i]);
-    if (http.GET() == 200) {
+    WiFiClientSecure sslClient;  // nuevo cliente por request
+    sslClient.setInsecure();
+    HTTPClient http; http.setTimeout(8000);
+    http.begin(sslClient, String("https://api.binance.com/api/v3/ticker/24hr?symbol=") + symbols[i]);
+    int code = http.GET();
+    if (code == 200) {
       StaticJsonDocument<512> doc;
-      deserializeJson(doc, http.getString());
-      float precio = safeAtof(doc["lastPrice"]          | "0");
-      float cambio = safeAtof(doc["priceChangePercent"] | "0");
-      criptos[i].nombre   = nombres[i];
-      criptos[i].precio   = "$" + formatearNumero(precio);
-      criptos[i].cambio   = String(abs(cambio), 2) + "%";
-      criptos[i].positivo = (cambio >= 0);
+      DeserializationError err = deserializeJson(doc, http.getString());
+      if (!err) {
+        float precio = safeAtof(doc["lastPrice"]          | "0");
+        float cambio = safeAtof(doc["priceChangePercent"] | "0");
+        if (precio > 0) {
+          criptos[i].nombre   = nombres[i];
+          criptos[i].precio   = "$" + formatearNumero(precio);
+          criptos[i].cambio   = String(abs(cambio), 2) + "%";
+          criptos[i].positivo = (cambio >= 0);
+          ok++;
+        }
+      }
+    } else {
+      Serial.println("Cripto FAIL [" + String(symbols[i]) + "]: HTTP " + String(code));
     }
-    http.end(); delay(100);
+    http.end(); delay(200);
   }
-  Serial.println("Cripto OK");
+  Serial.println("Cripto OK (" + String(ok) + "/3) BTC=" + criptos[0].precio);
 }
 
 void fetchDominancia() {
   if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setInsecure();
   HTTPClient http; http.setTimeout(8000);
-  http.begin("https://pro-api.coinmarketcap.com/v1/global-metrics/quotes/latest");
+  http.begin(client, "https://pro-api.coinmarketcap.com/v1/global-metrics/quotes/latest");
   http.addHeader("X-CMC_PRO_API_KEY", CMC_KEY);
-  if (http.GET() == 200) {
+  int code = http.GET();
+  if (code == 200) {
     StaticJsonDocument<2048> doc;
     deserializeJson(doc, http.getString());
     float dom    = doc["data"]["btc_dominance"]                       | 0.0f;
@@ -607,6 +729,8 @@ void fetchDominancia() {
     btcDomCambio = String(abs(cambio), 2) + "%";
     btcDomPos    = cambio >= 0;
     Serial.println("BTC Dom OK: " + btcDom);
+  } else {
+    Serial.println("BTC Dom FAIL: HTTP " + String(code) + " " + http.getString().substring(0, 80));
   }
   http.end();
 }
@@ -614,30 +738,42 @@ void fetchDominancia() {
 void fetchAcciones() {
   if (WiFi.status() != WL_CONNECTED) return;
   const char* symbols[] = {"TSLA","NVDA","MSFT","AAPL","GOOGL","SPY","QQQ","DIA","UUP"};
-  HTTPClient http; http.setTimeout(8000);
+  int ok = 0;
   for (int i = 0; i < 9; i++) {
-    http.begin(String("https://finnhub.io/api/v1/quote?symbol=") + symbols[i] + "&token=" + FINNHUB_KEY);
-    if (http.GET() == 200) {
+    WiFiClientSecure sslClient;
+    sslClient.setInsecure();
+    HTTPClient http; http.setTimeout(8000);
+    http.begin(sslClient, String("https://finnhub.io/api/v1/quote?symbol=") + symbols[i] + "&token=" + FINNHUB_KEY);
+    int code = http.GET();
+    if (code == 200) {
       StaticJsonDocument<256> doc;
-      deserializeJson(doc, http.getString());
-      float precio = doc["c"]  | 0.0f;
-      float cambio = doc["dp"] | 0.0f;
-      acciones[i].nombre   = symbols[i];
-      acciones[i].precio   = "$" + String(precio, 2);
-      acciones[i].cambio   = String(abs(cambio), 2) + "%";
-      acciones[i].positivo = (cambio >= 0);
+      DeserializationError err = deserializeJson(doc, http.getString());
+      if (!err) {
+        float precio = doc["c"]  | 0.0f;
+        float cambio = doc["dp"] | 0.0f;
+        acciones[i].nombre   = symbols[i];
+        acciones[i].precio   = "$" + String(precio, 2);
+        acciones[i].cambio   = String(abs(cambio), 2) + "%";
+        acciones[i].positivo = (cambio >= 0);
+        ok++;
+      }
+    } else {
+      Serial.println("Acciones FAIL [" + String(symbols[i]) + "]: HTTP " + String(code));
     }
     http.end(); delay(200);
   }
-  Serial.println("Acciones OK");
+  Serial.println("Acciones OK (" + String(ok) + "/9)");
 }
 
 void fetchForex() {
   if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure sslClient;
+  sslClient.setInsecure();
   HTTPClient http;
   http.setTimeout(8000);
-  http.begin("https://api.twelvedata.com/quote?symbol=EUR/USD,GBP/USD&apikey=" + String(TWELVEDATA_KEY));
-  if (http.GET() == 200) {
+  http.begin(sslClient, "https://api.twelvedata.com/quote?symbol=EUR/USD,GBP/USD&apikey=" + String(TWELVEDATA_KEY));
+  int code = http.GET();
+  if (code == 200) {
     StaticJsonDocument<2048> doc;
     deserializeJson(doc, http.getString());
 
@@ -654,76 +790,84 @@ void fetchForex() {
     }
   }
   http.end();
-  Serial.println("Forex OK");
+  Serial.println(code == 200 ? String("Forex OK") : "Forex FAIL: HTTP " + String(code));
 }
 
 void fetchDolar() {
   if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure sslClient;
+  sslClient.setInsecure();
   HTTPClient http; http.setTimeout(8000);
-  http.begin("https://dolarapi.com/v1/dolares/blue");
-  if (http.GET() == 200) {
+  http.begin(sslClient, "https://dolarapi.com/v1/dolares/blue");
+  int code = http.GET();
+  if (code == 200) {
     StaticJsonDocument<256> doc;
     deserializeJson(doc, http.getString());
     dolarBlue = "$" + String((float)(doc["venta"] | 0.0f), 0);
   }
   http.end();
-  Serial.println("Dolar OK: " + dolarBlue);
+  Serial.println(code == 200 ? "Dolar OK: " + dolarBlue : "Dolar FAIL: HTTP " + String(code));
 }
 
 void fetchNasa() {
   if (WiFi.status() != WL_CONNECTED) return;
-  Serial.println("NASA heap libre: " + String(ESP.getFreeHeap()));
+  size_t heapLibre = ESP.getFreeHeap();
+  Serial.println("NASA heap libre: " + String(heapLibre));
+  // 35K mínimo para la conexión SSL de metadata (~2KB JSON); imagen necesita más
+  if (heapLibre < 35000) {
+    Serial.println("NASA SKIP: heap critico (" + String(heapLibre) + " bytes)");
+    return;
+  }
 
   String imgUrl = "";
 
   WiFiClientSecure client;
   client.setInsecure();
-  HTTPClient http; http.setTimeout(8000);
-  http.begin(client, "https://api.nasa.gov/planetary/apod?api_key=" + String(NASA_KEY));
+  HTTPClient http; http.setTimeout(10000);
+  // APOD se mudó a science.nasa.gov. _fields deja la respuesta en ~400 bytes.
+  http.begin(client, "https://science.nasa.gov/wp-json/wp/v2/apod-basic?per_page=1&_fields=date,title,media_type,url,hdurl");
   int codeNasa = http.GET();
   Serial.println("NASA meta HTTP: " + String(codeNasa));
   if (codeNasa == 200) {
-    StaticJsonDocument<2048> doc;
-    String body = http.getString();
-    Serial.println("NASA body: " + body.substring(0, 200));
-    DeserializationError err = deserializeJson(doc, body);
-    if (err) {
+    DynamicJsonDocument doc(2048);
+    DeserializationError err = deserializeJson(doc, http.getString());
+    if (err || doc[0]["date"].isNull()) {
       Serial.println("NASA JSON err: " + String(err.c_str()));
       http.end();
       return;
     }
-    nasaTitulo = doc["title"].as<String>();
-    nasaFecha  = doc["date"].as<String>();
-    String tipo = doc["media_type"].as<String>();
-    Serial.println("NASA tipo: " + tipo);
-    Serial.println("NASA url: " + doc["url"].as<String>());
-
-    if (tipo == "image") {
-    imgUrl       = doc["url"].as<String>();
-    nasaVideoUrl = "";
-    } else {
-        nasaVideoUrl = doc["url"].as<String>();
-        // extraer ID de YouTube y armar URL de thumbnail
-        int embedIdx = nasaVideoUrl.indexOf("/embed/");
-        if (embedIdx >= 0) {
-            String idPart = nasaVideoUrl.substring(embedIdx + 7);
-            int qIdx = idPart.indexOf('?');
-            if (qIdx >= 0) idPart = idPart.substring(0, qIdx);
-            imgUrl = "https://img.youtube.com/vi/" + idPart + "/mqdefault.jpg";
-            Serial.println("NASA thumbnail YT: " + imgUrl);
-        }
+    String fechaAnterior = nasaFecha;
+    nasaTitulo = doc[0]["title"].as<String>();
+    nasaFecha  = doc[0]["date"].as<String>();
+    // Si la fecha cambió, limpiar caché de URL para no reutilizar imagen vieja
+    if (nasaFecha != fechaAnterior && fechaAnterior != "--") {
+      nasaLastImgUrl = "";
+      Serial.println("NASA: fecha cambio " + fechaAnterior + " -> " + nasaFecha + ", cache URL limpiado");
     }
-
+    // hdurl es la imagen (en los videos, un cuadro del video); url es la página web
+    String hd = doc[0]["hdurl"] | "";
+    String baja = hd; baja.toLowerCase();
+    if (baja.endsWith(".jpg") || baja.endsWith(".jpeg") || baja.endsWith(".png") || baja.endsWith(".gif")) {
+      imgUrl       = hd;
+      nasaVideoUrl = "";
+    } else {
+      nasaVideoUrl = doc[0]["url"] | "";
+    }
     Serial.println("NASA meta OK: " + nasaTitulo);
   } else {
-    Serial.println("NASA meta FAIL body: " + http.getString());
+    Serial.println("NASA meta FAIL");
   }
   http.end();
 
-  static String lastImgUrl = "";
-  if (imgUrl != "") lastImgUrl = imgUrl;
-  else imgUrl = lastImgUrl;
+  if (imgUrl != "") nasaLastImgUrl = imgUrl;
+  else imgUrl = nasaLastImgUrl;
   if (imgUrl == "") return;
+
+  // El JPEG necesita ~40-60KB de buffer + otra conexión SSL: verificar heap antes de intentar
+  if (ESP.getFreeHeap() < 65000) {
+    Serial.println("NASA img SKIP: heap insuf. para JPEG (" + String(ESP.getFreeHeap()) + " bytes) - fecha/titulo ya actualizados");
+    return;
+  }
 
   WiFiClientSecure client2;
   client2.setInsecure();
@@ -796,7 +940,7 @@ float ldrLeer() {
 void aplicarBrilloInmediato() {
   float target = constrain(ldrBrightPct + (float)userBrightOffset, 5.0f, 100.0f);
   currentBrightPct = target;
-  ledcWrite(0, (int)map((int)currentBrightPct, 0, 100, 10, 255));
+  BL_WRITE((int)map((int)currentBrightPct, 0, 100, 10, 255));
 }
 
 void tickBrillo() {
@@ -809,7 +953,7 @@ void tickBrillo() {
   }
   float target = constrain(ldrBrightPct + (float)userBrightOffset, 5.0f, 100.0f);
   currentBrightPct += (target - currentBrightPct) * 0.15f;
-  ledcWrite(0, (int)map((int)currentBrightPct, 0, 100, 10, 255));
+  BL_WRITE((int)map((int)currentBrightPct, 0, 100, 10, 255));
 }
 
 void dibujarBrilloUI() {
@@ -881,8 +1025,9 @@ void manejarToqueReloj() {
   // Redibujar sprite del reloj inmediatamente con el nuevo color
   struct tm t;
   if (getLocalTime(&t)) {
-    clockSprite.fillSprite(COLOR_BG);
-    clockSprite.setTextColor(coloresReloj[clockColorIdx].color, COLOR_BG);
+    clockSprite.setBitmapColor(coloresReloj[clockColorIdx].color, COLOR_BG);
+    clockSprite.fillSprite(0);
+    clockSprite.setTextColor(1, 0);
     char hora[9];
     sprintf(hora, "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
     setFont(clockSprite, 48);
@@ -906,8 +1051,9 @@ void manejarToqueReloj() {
 // ═══════════════════════════════════════════════════════
 
 void dibujarReloj(const String& climaLocal, const struct tm& t) {
-  clockSprite.fillSprite(COLOR_BG);
-  clockSprite.setTextColor(coloresReloj[clockColorIdx].color, COLOR_BG);
+  clockSprite.setBitmapColor(coloresReloj[clockColorIdx].color, COLOR_BG);
+  clockSprite.fillSprite(0);
+  clockSprite.setTextColor(1, 0);
   char hora[9];
   sprintf(hora, "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
   setFont(clockSprite, 48); // Tamaño de fuente seleccionada aca 40 px
@@ -1121,27 +1267,123 @@ void taskClock(void* param) {
 // TASK BACKGROUND — Core 0, prioridad 1
 // Un fetch cada 8s en orden rotativo
 // ═══════════════════════════════════════════════════════
-#define GEOIP_EACH 225  // cada ~30min (225 ciclos * 8s) — respeta límite gratuito de Google (50 req/día)
+#define GEOIP_EACH 225  // cada ~4hs (225 ciclos * 64s) — respeta límite gratuito de Google (50 req/día)
+
+// Arranca HTTP + mDNS + UDP + geolocalización. Idempotente: se llama al conectar.
+void iniciarServicios() {
+  if (serviciosIniciados || WiFi.status() != WL_CONNECTED) return;
+  serviciosIniciados = true;
+  MDNS.begin("espy");
+  MDNS.addService("http", "tcp", 80);
+  iniciarUDP();
+  Serial.println("Servicios iniciados. IP: " + WiFi.localIP().toString());
+  fetchGeoIPGoogle();   // ubicación precisa de la red actual (con fallback por IP)
+}
+
+// Reintenta WiFi cuando se cae / no hay red guardada, y reinicia servicios al volver.
+void mantenerWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    desconectadoDesde = 0;
+    if (!redRegistrada) {
+      redRegistrada = true;
+      String s = WiFi.SSID();
+      if (s.length()) guardarRed(s, WiFi.psk());
+    }
+    if (!serviciosIniciados) {
+      configTime(GMT_OFFSET, 0, NTP_SERVER);
+      iniciarServicios();
+      fetchInicialPendiente = true;
+    }
+    if (!ntpSincronizado) {
+      struct tm t;
+      if (getLocalTime(&t, 0)) ntpSincronizado = true;
+    }
+    return;
+  }
+  // Sin conexión: reintentar redes guardadas. El AP "espy-setup" sigue encendido todo el tiempo.
+  redRegistrada = false;
+  static bool buscando = false;
+  if (!buscando && millis() - ultimoReintentoWiFi > 30000) {
+    ultimoReintentoWiFi = millis();
+    // Si alguien está conectado al AP, no tocar el canal Wi-Fi (lo desconectaría).
+    if (WiFi.softAPgetStationNum() == 0) {
+      Serial.println("WiFi caido, buscando redes guardadas...");
+      WiFi.scanNetworks(true);      // en segundo plano: el panel sigue respondiendo
+      buscando = true;
+    }
+  }
+  if (buscando && WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+    buscando = false;
+    conectarVisible(WiFi.scanComplete());
+  }
+  // La conexión se perdió: si vuelve, mDNS/UDP deben rearmarse
+  if (serviciosIniciados) {
+    udpDiscovery.stop();
+    MDNS.end();
+    serviciosIniciados = false;
+  }
+}
+
+void ejecutarBarridoInicial() {
+  fetchClima();      vTaskDelay(pdMS_TO_TICKS(300));
+  fetchPronostico(); vTaskDelay(pdMS_TO_TICKS(300));
+  fetchCripto();     vTaskDelay(pdMS_TO_TICKS(300));
+  fetchDominancia(); vTaskDelay(pdMS_TO_TICKS(300));
+  fetchAcciones();   vTaskDelay(pdMS_TO_TICKS(300));
+  fetchForex();      vTaskDelay(pdMS_TO_TICKS(300));
+  fetchDolar();      vTaskDelay(pdMS_TO_TICKS(300));
+  fetchNasa();
+  climaNeedsRedraw = preciosNeedsRedraw = nasaNeedsRedraw = true;
+}
+
+#define RONDA_MS        (5UL * 60UL * 1000UL)   // entre rondas, MQTT queda conectado
+#define RONDAS_PRONOSTICO 6     // cada ~30 min
+#define RONDAS_NASA      12     // cada ~60 min
+#define RONDAS_GEOIP     48     // cada ~4 h (límite gratuito de Google)
+
+static void rondaDeDatos(uint32_t ronda) {
+  if (ronda % RONDAS_GEOIP == 0) fetchGeoIPGoogle();
+  fetchClima();      climaNeedsRedraw   = true;
+  fetchCripto();     preciosNeedsRedraw = true;
+  fetchDominancia();
+  fetchAcciones();
+  fetchForex();
+  fetchDolar();      preciosNeedsRedraw = true;
+  if (ronda % RONDAS_PRONOSTICO == 0) { fetchPronostico(); climaNeedsRedraw = true; }
+
+  // NASA: cada hora, o antes si falta la imagen o la guardada no es de hoy
+  bool nasaEsHoy = false;
+  if (nasaFecha != "--") {
+    time_t now = time(nullptr);
+    struct tm* lt = localtime(&now);
+    char todayStr[11];
+    sprintf(todayStr, "%04d-%02d-%02d", lt->tm_year+1900, lt->tm_mon+1, lt->tm_mday);
+    nasaEsHoy = (nasaFecha == String(todayStr));
+  }
+  if (ronda % RONDAS_NASA == 0 || nasaTitulo == "--" || nasaJpegLen == 0 || (!nasaEsHoy && ronda % 2 == 0)) {
+    fetchNasa();
+    nasaNeedsRedraw = true;
+  }
+}
+
 void taskBackground(void* param) {
+  uint32_t ronda = 0, ultimaRonda = 0;
   while (true) {
     vTaskDelay(pdMS_TO_TICKS(FETCH_INTERVAL));
     if (WiFi.status() != WL_CONNECTED) continue;
+    if (WiFi.softAPgetStationNum() > 0) continue;   // alguien configurando: toda la radio y memoria para el panel
+    if (!fetchInicialPendiente && millis() - ultimaRonda < RONDA_MS) continue;
 
-    // Actualizar ubicación cada 8 minutos (por si cambia de WiFi)
-    if (fetchCiclo % GEOIP_EACH == 0) { fetchGeoIPGoogle(); }
-
-    switch (fetchStep) {
-      case 0: fetchClima();                                              climaNeedsRedraw   = true; break;
-      case 1: fetchCripto();                                             preciosNeedsRedraw = true; break;
-      case 2: fetchDominancia();                                         preciosNeedsRedraw = true; break;
-      case 3: fetchAcciones();                                           preciosNeedsRedraw = true; break;
-      case 4: if (fetchCiclo % FOREX_EACH == 0) { fetchForex(); preciosNeedsRedraw = true; } break;
-      case 5: fetchDolar();                                              preciosNeedsRedraw = true; break;
-      case 6: if (fetchCiclo % PRONOSTICO_EACH == 0) { fetchPronostico(); climaNeedsRedraw = true; } break;
-      case 7: if (fetchCiclo % NASA_EACH == 0 || nasaTitulo == "--" || nasaJpegLen == 0) { fetchNasa(); nasaNeedsRedraw = true; } break;
+    pedirRed();
+    if (fetchInicialPendiente) {
+      fetchInicialPendiente = false;
+      ejecutarBarridoInicial();
+    } else {
+      rondaDeDatos(++ronda);
     }
-    fetchStep++;
-    if (fetchStep >= FETCH_STEPS) { fetchStep = 0; fetchCiclo++; }
+    liberarRed();
+    ultimaRonda = millis();
+    Serial.printf("Ronda de datos lista. Heap %u, pila libre %u\n", ESP.getFreeHeap(), (unsigned)uxTaskGetStackHighWaterMark(NULL));
   }
 }
 
@@ -1151,6 +1393,7 @@ void taskBackground(void* param) {
 // ═══════════════════════════════════════════════════════
 void setup() {
   Serial.begin(115200);
+  pinMode(BOOT_PIN, INPUT_PULLUP);
 
   tft.init();
   tft.invertDisplay(1);
@@ -1159,13 +1402,12 @@ void setup() {
 
 
   // Control PWM del backlight
-  ledcSetup(0, 5000, 8);
-  ledcAttachPin(21, 0);
+  BL_ATTACH();
 #ifdef USE_ADAPTIVE_BRIGHTNESS
   currentBrightPct = ldrLeer();    // arrancar con lectura real del LDR
-  ledcWrite(0, (int)map((int)currentBrightPct, 0, 100, 10, 255));
+  BL_WRITE((int)map((int)currentBrightPct, 0, 100, 10, 255));
 #else
-  ledcWrite(0, 100);               // brillo fijo — activo solo si USE_ADAPTIVE_BRIGHTNESS está comentado
+  BL_WRITE(100);               // brillo fijo — activo solo si USE_ADAPTIVE_BRIGHTNESS está comentado
 #endif
 
   #ifdef USE_SILKSCREEN_FONTS
@@ -1176,6 +1418,7 @@ void setup() {
   touch.begin(touchSPI);
   touch.setRotation(1);
 
+  clockSprite.setColorDepth(1);        // 1 bit = 4 KB (16 bits eran 64 KB y el TLS se quedaba sin memoria)
   clockSprite.createSprite(320, 100);
   TJpgDec.setJpgScale(1);
   TJpgDec.setSwapBytes(true);
@@ -1191,33 +1434,139 @@ void setup() {
   Serial.println("Ubicación guardada: " + ciudadActual);
 
   conectarWiFi();
-  sincronizarNTP();
   if (WiFi.status() == WL_CONNECTED) {
-    iniciarHttpServer();
-    MDNS.begin("espy");
-    MDNS.addService("http", "tcp", 80);
-    iniciarUDP();
-    Serial.println("mDNS: espy.local activo");
-
-    // Obtener ubicación precisa por WiFi + Google Geolocation API
-    fetchGeoIPGoogle();      delay(500);
+    sincronizarNTP();
+    iniciarServicios();   // HTTP + UDP + mDNS + geolocalización
+    fetchInicialPendiente = true;   // barrido completo lo hace la task de fondo
   }
-
-  fetchNasa();       delay(300);
-  fetchClima();      delay(300);
-  fetchPronostico(); delay(300);
-  fetchCripto();     delay(300);
-  fetchDominancia(); delay(300);
-  fetchAcciones();   delay(300);
-  fetchForex();      delay(300);
-  fetchDolar();      delay(300);
+  // Si no hay WiFi: loop() sigue reintentando y arranca todo apenas conecte.
 
   tft.fillScreen(COLOR_BG);
   dibujarPantallaActiva();
   dibujarNav();
 
-  xTaskCreatePinnedToCore(taskBackground, "bg", 32768, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(taskBackground, "bg", 20480, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(taskClock,      "clock",  6144, NULL, 10, NULL, 1);
+  iniciarMqtt();   // conecta solo cuando haya Wi-Fi + hora NTP; reintenta con backoff
+}
+
+
+// ═══════════════════════════════════════════════════════
+// ÓRDENES REMOTAS (MQTT) — se ejecutan siempre desde loop()
+// ═══════════════════════════════════════════════════════
+#define PANTALLA_MENSAJE 5          // pantalla temporal, no está en la barra de navegación
+char     mensajeTexto[201] = "";
+uint32_t mensajeHastaMs    = 0;     // 0 = hasta que se toque la pantalla
+int      pantallaAntesMensaje = 1;
+
+void cambiarPantalla(int nav) {
+  if (nav < 0 || nav > 4) return;
+  pantallaActiva = nav;
+  tft.fillScreen(COLOR_BG);   // limpia todo incluyendo el área de nav anterior
+  if (nav == 0) {
+    // ESPY: el próximo loop dibuja la cara, sin nav
+  } else if (nav == 1) {
+    struct tm t;
+    if (getLocalTime(&t)) dibujarReloj(climaTemp, t);
+    dibujarNav();
+  } else {
+    dibujarPantallaActiva();
+    dibujarNav();
+  }
+}
+
+void dibujarMensaje() {
+  tft.fillScreen(COLOR_BG);
+  tft.setTextColor(COLOR_CYAN, COLOR_BG); setFont(FONT_MEDIUM);
+  tft.setCursor(10, 10); tft.print("MENSAJE");
+  tft.drawLine(0, 34, SCREEN_W, 34, COLOR_CYAN);
+
+  // Texto con corte por palabras; medimos con la fuente activa.
+  tft.setTextColor(COLOR_WHITE, COLOR_BG); setFont(FONT_NORMAL);
+  const int margen = 10, anchoMax = SCREEN_W - 2 * margen;
+  const int alto = tft.fontHeight() + 4;
+  int y = 46;
+  String linea = "", palabra = "";
+  auto volcar = [&]() {
+    if (y + alto <= 222 && linea.length()) { tft.setCursor(margen, y); tft.print(linea); }
+    y += alto; linea = "";
+  };
+  for (size_t i = 0; ; i++) {
+    char c = mensajeTexto[i];
+    if (c == ' ' || c == 0) {
+      if (palabra.length()) {
+        String prueba = linea.length() ? linea + " " + palabra : palabra;
+        if (tft.textWidth(prueba) <= anchoMax) linea = prueba;
+        else { volcar(); linea = palabra; }
+        palabra = "";
+      }
+      if (c == 0) break;
+    } else {
+      palabra += c;
+      while (tft.textWidth(palabra) > anchoMax && palabra.length() > 1) {   // palabra más larga que la línea
+        String resto = palabra.substring(palabra.length() - 1);
+        palabra.remove(palabra.length() - 1);
+        if (linea.length()) volcar();
+        linea = palabra; volcar();
+        palabra = resto;
+      }
+    }
+  }
+  if (linea.length()) volcar();
+
+  tft.setTextColor(COLOR_MUTED, COLOR_BG); setFont(FONT_TINY);
+  tft.setCursor(10, 228); tft.print("toca la pantalla para cerrar");
+}
+
+void mostrarMensaje(const char* utf8, uint32_t segundos) {
+  plegarAscii(utf8, mensajeTexto, sizeof(mensajeTexto));
+  if (!mensajeTexto[0]) return;
+  mensajeHastaMs = segundos ? millis() + segundos * 1000UL : 0;
+  if (pantallaActiva != PANTALLA_MENSAJE) pantallaAntesMensaje = pantallaActiva;
+  pantallaActiva = PANTALLA_MENSAJE;
+  dibujarMensaje();
+}
+
+void cerrarMensaje() {
+  int vuelta = (pantallaAntesMensaje >= 0 && pantallaAntesMensaje <= 4) ? pantallaAntesMensaje : 1;
+  cambiarPantalla(vuelta);
+}
+
+// Vacía la cola que llena la task MQTT y aplica cada orden.
+void procesarComandosRemotos() {
+  if (!colaCmdRemoto) return;
+  CmdRemoto m;
+  while (xQueueReceive(colaCmdRemoto, &m, 0) == pdTRUE) {
+    StaticJsonDocument<512> doc;
+    if (deserializeJson(doc, m.data)) { Serial.println("MQTT: JSON invalido"); continue; }
+
+    if (doc.containsKey("animation")) {
+      const char* anim = doc["animation"] | "";
+      const char* task = doc["task"]      | "";
+      if (!aplicarAnimacion(anim, task, doc["duration"] | 0, doc["oneshot"] | false))
+        Serial.println("MQTT: animacion desconocida");
+    }
+
+    if (doc.containsKey("screen")) {
+      int destino = -1;
+      if (doc["screen"].is<int>()) destino = doc["screen"].as<int>();
+      else {
+        String n = doc["screen"].as<String>(); n.toLowerCase();
+        if      (n == "espy")                    destino = 0;
+        else if (n == "inicio" || n == "home")   destino = 1;
+        else if (n == "clima")                   destino = 2;
+        else if (n == "mercado")                 destino = 3;
+        else if (n == "apod")                    destino = 4;
+      }
+      if (destino >= 0 && destino <= 4 && destino != pantallaActiva) cambiarPantalla(destino);
+    }
+
+    if (doc.containsKey("text")) {
+      const char* txt = doc["text"] | "";
+      mostrarMensaje(txt, doc["seconds"] | 15);
+    }
+    mqttPublicarYa = true;   // la task publica el estado nuevo como acuse
+  }
 }
 
 
@@ -1225,11 +1574,36 @@ void setup() {
 // LOOP — touch + redibujo cuando llegan datos nuevos
 // ═══════════════════════════════════════════════════════
 void loop() {
-  tickHttpServer();
-  tickUDP();
+  tickBotonWiFi();
+  procesarWiFiPendiente();
+  mantenerWiFi();
+  tickHttpServer(); dnsPortal.processNextRequest();   // siempre: sirve el portal de Wi-Fi también por el AP propio
+  if (serviciosIniciados) tickUDP();
+  procesarComandosRemotos();
 #ifdef USE_ADAPTIVE_BRIGHTNESS
   tickBrillo();
 #endif
+
+  // ── Reinicio diario a las 4:00 AM ─────────────────────────
+  if (ntpSincronizado) {
+    struct tm tNow;
+    if (getLocalTime(&tNow)) {
+      if (tNow.tm_hour == 4 && tNow.tm_min == 0 && tNow.tm_sec < 2) {
+        Serial.println("Reinicio diario programado - 4:00 AM");
+        delay(500);
+        ESP.restart();
+      }
+    }
+  }
+
+  // ── Mensaje remoto: se cierra al tocar o al vencer el tiempo ──
+  if (pantallaActiva == PANTALLA_MENSAJE) {
+    bool toque = touch.tirqTouched() && touch.touched() && millis() - lastTouch > TOUCH_DEBOUNCE;
+    if (toque) lastTouch = millis();
+    if (toque || (mensajeHastaMs && (int32_t)(millis() - mensajeHastaMs) >= 0)) cerrarMensaje();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    return;
+  }
 
   // ── Tab ESPY: pantalla completa, toque izquierdo → INICIO ──
   if (pantallaActiva == 0) {
@@ -1240,7 +1614,6 @@ void loop() {
       lastTouch = millis();
       if (x > SCREEN_W * 2 / 3) {       // tercio derecho → INICIO con nav
         pantallaActiva = 1;
-        lastBrightShown = -1;           // fuerza redibujo del widget brillo al entrar
         tft.fillScreen(COLOR_BG);
         struct tm t;
         if (getLocalTime(&t)) dibujarReloj(climaTemp, t);
@@ -1276,19 +1649,7 @@ void loop() {
   // ── Navegación por barra ───────────────────────────────────
   int nav = leerToqueNav();
   if (nav >= 0 && nav < 5 && nav != pantallaActiva) {
-    pantallaActiva = nav;
-    tft.fillScreen(COLOR_BG);   // limpia todo incluyendo el área de nav anterior
-    if (nav == 0) {
-      // ESPY: el próximo loop dibuja la cara, sin nav
-    } else if (nav == 1) {
-      lastBrightShown = -1;           // fuerza redibujo del widget brillo al entrar
-      struct tm t;
-      if (getLocalTime(&t)) dibujarReloj(climaTemp, t);
-      dibujarNav();
-    } else {
-      dibujarPantallaActiva();
-      dibujarNav();
-    }
+    cambiarPantalla(nav);
   }
 
   vTaskDelay(pdMS_TO_TICKS(50));

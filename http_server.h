@@ -64,23 +64,10 @@ static void handleEspyAnimation() {
   const char* task = doc["task"]      | "";
   uint32_t    dur  = doc["duration"]  | 0;
   bool        one  = doc["oneshot"]   | false;
-  espyOneShot = one;
 
-  if      (strcmp(anim, "startup") == 0) { estadoEspy = ESPY_STARTUP; tareaActual = ""; tiempoDuracion = 0; }
-  else if (strcmp(anim, "idle")   == 0) { estadoEspy = ESPY_IDLE;  tareaActual = ""; tiempoDuracion = 0; }
-  else if (strcmp(anim, "focus")  == 0) { estadoEspy = ESPY_FOCUS; tareaActual = task; }
-  else if (strcmp(anim, "break")  == 0) { estadoEspy = ESPY_BREAK; tareaActual = ""; }
-  else if (strcmp(anim, "love")   == 0) { estadoEspy = ESPY_LOVE;  tareaActual = ""; tiempoDuracion = 0; }
-  else if (strcmp(anim, "angry")  == 0 ||
-           strcmp(anim, "paused") == 0) { estadoEspy = ESPY_ANGRY; tareaActual = ""; tiempoDuracion = 0; }
-  else {
+  if (!aplicarAnimacion(anim, task, dur, one)) {
     espyServer.send(400, "application/json", "{\"error\":\"Animacion desconocida\"}");
     return;
-  }
-
-  if (dur > 0 && (estadoEspy == ESPY_FOCUS || estadoEspy == ESPY_BREAK)) {
-    tiempoDuracion = dur;
-    tiempoInicioMs = millis();
   }
 
   espyServer.send(200, "application/json", "{\"success\":true}");
@@ -90,8 +77,8 @@ static void handleEspyReset() {
   corsHeaders();
   espyServer.send(200, "application/json", "{\"success\":true}");
   delay(200);
-  WiFiManager wm;
-  wm.resetSettings();
+  borrarRedes();
+  WiFi.disconnect(true, true);
   ESP.restart();
 }
 
@@ -102,6 +89,11 @@ void iniciarHttpServer() {
   espyServer.on("/api/animation", HTTP_OPTIONS, handleEspyCORS);
   espyServer.on("/api/reset",     HTTP_POST,    handleEspyReset);
   espyServer.on("/api/reset",     HTTP_OPTIONS, handleEspyCORS);
+  // Portal cautivo: cualquier otra dirección (detección de internet del celu) va al panel de Wi-Fi
+  espyServer.onNotFound([]() {
+    espyServer.sendHeader("Location", "http://192.168.4.1/", true);
+    espyServer.send(302, "text/plain", "");
+  });
   espyServer.begin();
   Serial.println("HTTP Espy server iniciado :80");
 }

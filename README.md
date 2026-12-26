@@ -83,6 +83,28 @@ Device is also discoverable via:
 
 ---
 
+## ░ MQTT (REMOTE, ANY WIFI) ░
+
+Besides the LAN API, Espy keeps a TLS connection (port 8883, CA-verified,
+DigiCert Global Root G2) to an MQTT broker, so it can be driven from anywhere.
+Needs Wi-Fi + NTP time; reconnects with backoff (3s → 60s).
+
+```
+espy/<id>/cmd     ← orders (JSON, QoS 1)
+espy/<id>/estado  → retained status; {"online":false} via Last Will on disconnect
+```
+
+```json
+{"animation":"focus","task":"Estudiar","duration":1500,"oneshot":false}
+{"screen":"espy"}                     // espy | inicio | clima | mercado | apod
+{"text":"Hola, ¿cómo va?","seconds":15}   // seconds 0 = until touched
+```
+
+Fields can be combined in one message. Accents are folded to ASCII (GLCD font).
+Credentials live in `secrets.h` (`MQTT_HOST/PORT/USER/PASS/DEVICE_ID`).
+
+---
+
 ## ░ DATA SOURCES ░
 
 | Data | Source |
@@ -128,7 +150,9 @@ Preferences
 
 ## ░ BUILD ░
 
-Open `espy.ino` in Arduino IDE or PlatformIO.
+Open `espy.ino` in Arduino IDE (board **ESP32 Dev Module**, partition scheme
+**Minimal SPIFFS (1.9MB APP with OTA)** — the default 1.2MB is too small).
+Extra library: **PubSubClient**.
 Copy `secrets.h.example` → `secrets.h` and fill in your API keys.
 
 ```cpp
